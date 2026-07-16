@@ -22,6 +22,8 @@ DISTRO_NAME=""
 
 ROLE=""
 IFACE=""
+NETWORK="tcp"
+LNET_NETWORK="tcp"
 DEVICE=""
 FSNAME="fs0"
 INDEX="0"
@@ -52,19 +54,22 @@ Usage:
 
 Required by role:
   mgsmdt:
-    --iface IFACE              LNet TCP interface, for example ens192
+    --iface IFACE              Network interface used by LNet, for example ens192
     --device DEVICE            MDT block device; /dev/disk/by-id/... is preferred
 
   oss:
-    --iface IFACE              LNet TCP interface
+    --iface IFACE              Network interface used by LNet
     --device DEVICE            OST block device
-    --mgs-nid NID              MGS NID, for example 192.168.50.11@tcp
+    --mgs-nid NID              MGS NID, for example 192.168.50.11@tcp or
+                               192.168.50.11@o2ib for --network rdma
 
   client:
-    --iface IFACE              LNet TCP interface
+    --iface IFACE              Network interface used by LNet
     --mgs-nid NID              MGS NID
 
 Options:
+  --network tcp|rdma           LNet transport, default tcp. RDMA uses Lustre's
+                               o2ib LND and requires a working RDMA interface.
   --fsname NAME                Filesystem name, default fs0; maximum 8 characters
   --index N                    MDT/OST index, default 0
   --mountpoint PATH            Defaults:
@@ -80,6 +85,12 @@ Options:
 Examples:
   sudo ./${SCRIPT_NAME} \\
     --role mgsmdt --iface ens192 \\
+    --device /dev/disk/by-id/wwn-REPLACE_ME \\
+    --fsname fs0 \\
+    --wipe-confirm ${WIPE_TOKEN}
+
+  sudo ./${SCRIPT_NAME} \\
+    --role mgsmdt --iface ens34f0 --network rdma \\
     --device /dev/disk/by-id/wwn-REPLACE_ME \\
     --fsname fs0 \\
     --wipe-confirm ${WIPE_TOKEN}
@@ -105,6 +116,7 @@ parse_args() {
         case "$1" in
             --role)          [[ $# -ge 2 ]] || die "--role requires a value"; ROLE="$2"; shift 2 ;;
             --iface)         [[ $# -ge 2 ]] || die "--iface requires a value"; IFACE="$2"; shift 2 ;;
+            --network)       [[ $# -ge 2 ]] || die "--network requires a value"; NETWORK="$2"; shift 2 ;;
             --device)        [[ $# -ge 2 ]] || die "--device requires a value"; DEVICE="$2"; shift 2 ;;
             --fsname)        [[ $# -ge 2 ]] || die "--fsname requires a value"; FSNAME="$2"; shift 2 ;;
             --index)         [[ $# -ge 2 ]] || die "--index requires a value"; INDEX="$2"; shift 2 ;;
@@ -127,6 +139,11 @@ validate_inputs() {
     [[ "$ROLE" =~ ^(mgsmdt|oss|client)$ ]] || die "--role must be mgsmdt, oss, or client"
     [[ -n "$IFACE" ]] || die "--iface is required"
     [[ -d "/sys/class/net/${IFACE}" ]] || die "Network interface does not exist: ${IFACE}"
+    case "$NETWORK" in
+        tcp)  LNET_NETWORK="tcp" ;;
+        rdma) LNET_NETWORK="o2ib" ;;
+        *)    die "--network must be tcp or rdma" ;;
+    esac
     [[ "$FSNAME" =~ ^[A-Za-z0-9_-]{1,8}$ ]] || die "--fsname must be 1-8 characters: letters, digits, _ or -"
     [[ "$INDEX" =~ ^[0-9]+$ ]] || die "--index must be a non-negative integer"
     (( INDEX <= 65535 )) || die "--index is too large"
@@ -152,7 +169,16 @@ validate_inputs() {
 
 validate_nid() {
     [[ -n "$MGS_NID" ]] || die "--mgs-nid is required for ${ROLE}"
-    [[ "$MGS_NID" == *@* ]] || die "--mgs-nid should look like 192.168.50.11@tcp"
+    case "$NETWORK" in
+        tcp)
+            [[ "$MGS_NID" =~ @tcp[0-9]*$ ]] || die \
+                "--mgs-nid must use the TCP LNet selected by --network tcp, for example 192.168.50.11@tcp"
+            ;;
+        rdma)
+            [[ "$MGS_NID" =~ @o2ib[0-9]*$ ]] || die \
+                "--mgs-nid must use the o2ib LNet selected by --network rdma, for example 192.168.50.11@o2ib"
+            ;;
+    esac
 }
 
 check_os() {
@@ -195,6 +221,11 @@ check_software_installed() {
         modinfo lustre >/dev/null 2>&1 || die "The Lustre server module is unavailable for $(uname -r)."
         modinfo osd_ldiskfs >/dev/null 2>&1 || die "The osd_ldiskfs module is unavailable for $(uname -r)."
     fi
+
+    if [[ "$NETWORK" == "rdma" ]]; then
+        modinfo ko2iblnd >/dev/null 2>&1 || die \
+            "The Lustre RDMA module ko2iblnd is unavailable for $(uname -r). Install an RDMA-enabled Lustre module package first."
+    fi
 }
 
 secure_boot_check() {
@@ -204,6 +235,12 @@ secure_boot_check() {
 }
 
 configure_firewall() {
+    if [[ "$NETWORK" == "rdma" ]]; then
+        (( OPEN_FIREWALL )) && warn \
+            "--open-firewall only manages Lustre TCP port 988 and is ignored for --network rdma."
+        return 0
+    fi
+
     if ! systemctl is-active --quiet firewalld; then
         return 0
     fi
@@ -219,10 +256,11 @@ configure_firewall() {
 }
 
 configure_lnet() {
-    log "Configuring LNet tcp(${IFACE})..."
+    local lnet_config="${LNET_NETWORK}(${IFACE})"
+    log "Configuring LNet ${NETWORK} transport as ${lnet_config}..."
     cat > /etc/modprobe.d/lnet.conf <<EOF_LNET
 # Managed by ${SCRIPT_NAME}
-options lnet networks="tcp(${IFACE})"
+options lnet networks="${lnet_config}"
 EOF_LNET
 
     if [[ "$ROLE" == "client" ]]; then
@@ -241,20 +279,31 @@ EOF_MODULES
     if findmnt -rn -t lustre | grep -q .; then
         warn "A Lustre filesystem is already mounted; preserving currently loaded modules."
     else
-        modprobe -r osd_ldiskfs lustre lnet 2>/dev/null || true
+        local module
+        for module in osd_ldiskfs lustre ko2iblnd ksocklnd lnet; do
+            modprobe -r "$module" 2>/dev/null || true
+        done
     fi
 
     modprobe lnet
     modprobe lustre
     [[ "$ROLE" == "client" ]] || modprobe osd_ldiskfs
 
-    local nids
+    local nids active_network
     nids="$(lctl list_nids 2>/dev/null || true)"
-    [[ -n "$nids" && "$nids" != "0@lo" ]] || die "LNet did not create a TCP NID. Check interface ${IFACE} and the kernel log."
+    if ! grep -Eq "@${LNET_NETWORK}(0)?$" <<<"$nids"; then
+        die "LNet did not create an ${LNET_NETWORK} NID. Check interface ${IFACE}, the ${NETWORK} transport, and the kernel log."
+    fi
+
+    active_network="$(lnetctl net show --net "$LNET_NETWORK" 2>/dev/null || true)"
+    if ! awk -v iface="$IFACE" \
+        '$1 ~ /^[0-9]+:$/ && $2 == iface { found=1 } END { exit !found }' <<<"$active_network"; then
+        die "LNet ${LNET_NETWORK} is not active on interface ${IFACE}. Check the interface state and the kernel log."
+    fi
 
     log "Local NID(s):"
     lctl list_nids
-    lnetctl net show || true
+    printf '%s\n' "$active_network"
 }
 
 check_device_safe_to_format() {
@@ -465,6 +514,7 @@ print_summary() {
 
 ========== Lustre deployment summary ==========
 Role:           ${ROLE}
+LNet transport: ${NETWORK} (${LNET_NETWORK})
 EL release:     ${DISTRO_NAME}
 Running kernel: $(uname -r)
 Local NID(s):
